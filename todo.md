@@ -70,28 +70,54 @@ file_shared event → call files.info API → get url_private_download
   - `Distress` — uncomfortable exchanges
   - `Embarrassment` — social friction
   - `Doubt` — uncertainty/hedging
-  - Note: Hume does not have a dedicated "sarcasm" label but sarcasm correlates with
-    high `Amusement` + high `Contempt` + low `Joy` + prosody variance
+  - Note: Hume has **no dedicated sarcasm model**. Best approach: cross-reference
+    the **Prosody** model (acoustic incongruence — high `Amusement` + low `Joy`) with
+    the **Language** model (up to 50 tokens of context — flags meaning shifts). A
+    mismatch between positive-word content and negative/amused prosody = sarcasm signal.
 
 ### Implementation Steps
 
-- [ ] Submit audio job via Hume SDK:
+- [ ] Submit audio job via Hume SDK (current API as of 2025):
   ```python
-  from hume import HumeBatchClient
-  from hume.models.config import ProsodyConfig
+  from hume import HumeClient
+  from hume.expression_measurement.batch import Models, Prosody, Language
 
-  client = HumeBatchClient(api_key=HUME_API_KEY)
-  config = ProsodyConfig()
-  job = client.submit_job([], [config], files=["recording.mp3"])
-  job.await_complete()
-  predictions = job.get_predictions()
+  client = HumeClient(api_key=HUME_API_KEY)
+
+  job = client.expression_measurement.batch.start_inference_job(
+      models=Models(
+          prosody=Prosody(granularity="utterance"),
+          language=Language(granularity="sentence"),  # for sarcasm via text
+      ),
+      urls=["https://signed-url-to-recording.mp3"],
+      # OR use local file upload (max 100MB) via multipart form
+  )
   ```
+  Note: File size limits — 1 GB via URL, 100 MB via local upload, max 3 hours duration.
+
+- [ ] Poll for completion then retrieve predictions:
+  ```python
+  import time
+  while True:
+      details = client.expression_measurement.batch.get_job_details(id=job.job_id)
+      if details.state.status == "COMPLETED":
+          break
+      time.sleep(5)
+  predictions = client.expression_measurement.batch.get_job_predictions(id=job.job_id)
+  ```
+  (Alternatively set `callback_url=` on submit to receive a webhook instead of polling.)
+
 - [ ] Parse predictions to extract per-utterance emotion scores and timestamps:
   ```python
-  for utterance in predictions[0]["results"]["predictions"][0]["models"]["prosody"]["grouped_predictions"][0]["predictions"]:
-      begin = utterance["time"]["begin"]
-      end   = utterance["time"]["end"]
-      emotions = {e["name"]: e["score"] for e in utterance["emotions"]}
+  segments = (
+      predictions[0]["results"]["predictions"][0]
+      ["models"]["prosody"]["grouped_predictions"][0]["predictions"]
+  )
+  for seg in segments:
+      begin    = seg["time"]["begin"]   # seconds (float)
+      end      = seg["time"]["end"]
+      emotions = {e["name"]: e["score"] for e in seg["emotions"]}
+      text     = seg.get("text", "")   # transcript of this utterance
   ```
 - [ ] Implement `score_awkwardness(emotions: dict) -> float`:
   - Weighted sum of: `Awkwardness`, `Embarrassment`, `Confusion`, `Contempt`, `Distress`, `Doubt`
@@ -155,14 +181,17 @@ file_shared event → call files.info API → get url_private_download
   9. Upload each clip via `client.files_upload_v2()`
   10. Reply in thread with summary of findings
 
-- [ ] Implement `upload_clip_to_slack(client, channel, thread_ts, clip_bytes, label)`:
+- [ ] Implement `upload_clip_to_slack(client, channel, thread_ts, clip_path, label)`:
   ```python
+  # Note: files.upload was sunset March 11, 2025. Use files_upload_v2 which
+  # wraps files.getUploadURLExternal + files.completeUploadExternal internally.
   client.files_upload_v2(
       channel=channel,
       thread_ts=thread_ts,
+      file=clip_path,                 # local file path
       filename=f"{label}.mp3",
-      content=clip_bytes,
-      initial_comment=f"Awkward moment: {label}"
+      title=label,
+      initial_comment=f"Notable moment: {label}"
   )
   ```
 - [ ] Format the summary message:
@@ -176,8 +205,9 @@ file_shared event → call files.info API → get url_private_download
 - [ ] Handle non-audio files gracefully (silently ignore or notify)
 - [ ] Handle Hume job failures (retry once, then notify user)
 - [ ] Handle recordings with no awkward moments found (post friendly message)
-- [ ] Handle large files: Hume has a 100MB file size limit
-- [ ] Handle long recordings: consider chunking if > 30 min
+- [ ] Handle large files: Hume local upload limit is **100 MB**; for larger files upload
+      to S3/GCS and pass a signed URL (limit: 1 GB, 3 hours max duration)
+- [ ] Handle long recordings: consider chunking if > 3 hours
 - [ ] Add timeout handling for Hume job polling (max wait ~5 min)
 - [ ] Rate limiting: Slack file upload and Hume API rate limits
 
@@ -232,10 +262,14 @@ mp3editor/
 
 ## Key API References
 
-- **Hume AI Expression Measurement**: https://dev.hume.ai/docs/expression-measurement/batch
-- **Hume Prosody Model**: emotion scores with timestamps per utterance
-- **Slack Bolt Python**: https://slack.dev/bolt-python/
+- **Hume AI Expression Measurement Overview**: https://dev.hume.ai/docs/expression-measurement/overview
+- **Hume AI Batch API**: https://dev.hume.ai/docs/expression-measurement/rest
+- **Hume Batch Start Inference Job**: https://dev.hume.ai/reference/expression-measurement-api/batch/start-inference-job
+- **Hume Get Job Predictions**: https://dev.hume.ai/reference/expression-measurement-api/batch/get-job-predictions
+- **Hume Python SDK**: https://github.com/HumeAI/hume-python-sdk
+- **Slack Bolt Python**: https://github.com/slackapi/bolt-python
 - **Slack `file_shared` event**: https://api.slack.com/events/file_shared
 - **Slack `files.info`**: https://api.slack.com/methods/files.info
-- **Slack `files.upload`** (v2): https://api.slack.com/methods/files.getUploadURLExternal
-- **pydub docs**: https://github.com/jiaaro/pydub
+- **Slack files.upload sunset notice (March 2025)**: https://api.slack.com/changelog/2024-04-a-better-way-to-upload-files-is-here-to-stay
+- **Slack files_upload_v2 tutorial**: https://api.slack.com/tutorials/tracks/uploading-files-python
+- **pydub**: https://github.com/jiaaro/pydub
